@@ -28,6 +28,7 @@
   let grid = {};
   let activePosCode = null;
   let squad = null;
+  let fullSquad = [];                 // live squad before any hidden players are removed
   let scoutSquad = null;
   let currentTab = 'squadDepth';
 
@@ -2187,6 +2188,20 @@
       el.potentialToggle.addEventListener('change', () => computeAndRender());
     }
 
+    const hiddenList = document.getElementById('hiddenList');
+    if (hiddenList) {
+      hiddenList.addEventListener('change', (e) => {
+        const cb = e.target;
+        if (!cb || !cb.dataset || cb.dataset.pid === undefined) return;
+        if (cb.checked) hiddenIds.add(cb.dataset.pid); else hiddenIds.delete(cb.dataset.pid);
+        saveHiddenIds();
+        squad = { players: visibleSquad(fullSquad) };
+        const countEl = document.getElementById('hiddenCount');
+        const n = fullSquad.filter(p => hiddenIds.has(String(p.id))).length;
+        if (countEl) countEl.textContent = n ? `(${n} hidden)` : '';
+        computeAndRender();
+      });
+    }
     if (el.hideInjuredToggle) {
       el.hideInjuredToggle.addEventListener('change', () => computeAndRender());
     }
@@ -2290,11 +2305,44 @@
     });
   }
 
+  // --- Hidden players: leave a player out of every squad list (e.g. one who has left or retired) ---
+  // Remembered per computer by player ID, so it survives a rescan. Only the live squad uses it.
+  const HIDDEN_STORAGE_KEY = 'fm27plus.hiddenPlayers';
+  let hiddenIds = new Set();
+  try {
+    const saved = JSON.parse(localStorage.getItem(HIDDEN_STORAGE_KEY) || '[]');
+    if (Array.isArray(saved)) hiddenIds = new Set(saved.map(String));
+  } catch (e) { /* storage unavailable: nothing hidden */ }
+
+  function visibleSquad(players) {
+    return players.filter(p => !hiddenIds.has(String(p.id)));
+  }
+
+  function saveHiddenIds() {
+    try { localStorage.setItem(HIDDEN_STORAGE_KEY, JSON.stringify([...hiddenIds])); } catch (e) { /* storage unavailable */ }
+  }
+
+  function renderHiddenPanel() {
+    const box = document.getElementById('hiddenPlayersBox');
+    const list = document.getElementById('hiddenList');
+    if (!box || !list) return;
+    box.hidden = fullSquad.length === 0;
+    const count = fullSquad.filter(p => hiddenIds.has(String(p.id))).length;
+    const countEl = document.getElementById('hiddenCount');
+    if (countEl) countEl.textContent = count ? `(${count} hidden)` : '';
+    const esc = t => String(t == null ? '' : t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    list.innerHTML = fullSquad.slice().sort((a, b) => String(a.info.Player).localeCompare(String(b.info.Player))).map(p =>
+      `<label><input type="checkbox" data-pid="${esc(p.id)}"${hiddenIds.has(String(p.id)) ? ' checked' : ''}> ${esc(p.info.Player)}<span class="sub">${esc(p.info.Age != null ? p.info.Age : '')}</span></label>`
+    ).join('');
+  }
+
   // Entry points for memory-bridge.js (live data straight from FM's memory).
   window.FM26App = {
     setSquad(players, statusText, info) {
       if (info && info.game_date) gameDate = parseDmy(info.game_date);
-      squad = { players };
+      fullSquad = players;
+      squad = { players: visibleSquad(players) };
+      renderHiddenPanel();
       if (el.importStatus) el.importStatus.textContent = statusText || '';
       computeAndRender();
     },

@@ -153,7 +153,7 @@
     // Injury status (squad lists only use it): undefined when the server doesn't say, so the checkbox stays hidden.
     const injured = typeof p.injured === 'boolean' ? p.injured : undefined;
     return {
-      info: { Player: p.name, Age: p.age || null, Position: p.pos }, raw, normRaw, injured, injury: p.injury || '',
+      id: p.id, info: { Player: p.name, Age: p.age || null, Position: p.pos }, raw, normRaw, injured, injury: p.injury || '',
       _v: v, ratings: p.ratings, feet: { l: p.attrs[lf] / 5, r: p.attrs[rf] / 5 },
       ca: p.ca, pa: p.pa, valueNum: p.value || 0, wageNum: p.wage || 0, expires: p.expires || '',
       // Today's condition and match sharpness in % (the squad list re-reads them on every load).
