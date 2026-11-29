@@ -40,7 +40,9 @@ is an **estimate**, not a value read from the game:
 - loans use looser thresholds (a season at a smaller club for games is an easy sell), go up for players
   outside their club's best 11 who'd be in your squad, down for key players, players who wouldn't make your
   best 22 and players over 28, and are impossible for free agents and players already out on loan; free
-  agents are always interested in a transfer.
+  agents are judged on their own standing: a free agent whose reputation is well above your club's isn't
+  assumed to want a move down just because he is free (his reputation, less 400 for being out of work, is compared
+  with your club's stature like a club would be).
 
 Every threshold is a constant at the top of `fm26mem/interest.py`. They have **not** been checked against
 the game's own Player Interest lists yet - see `CALIBRATION.md`.

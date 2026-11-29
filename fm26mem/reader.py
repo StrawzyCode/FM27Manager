@@ -643,7 +643,7 @@ class Snapshot:
             loyalty=self.personality[:, L.PERSONALITY_ORDER.index('Loyalty')].astype(np.int64),
             months_left=self.contract_months_left(), on_loan=self.loan_club_ptr != 0,
             same_nation=(self.ptr_nation == np.uint64(self.home_nation_ptr)) if self.home_nation_ptr else np.zeros(self.n, bool),
-            my_rep=my_rep, my_stature=my_stature, my_cas=self.ca[squad])
+            my_rep=my_rep, my_stature=my_stature, my_cas=self.ca[squad], current_rep=self.rep[:, 1].astype(np.int64))
         return self._interest
 
     # ------------------------------------------------------- home-grown status

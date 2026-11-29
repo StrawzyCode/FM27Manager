@@ -52,7 +52,11 @@ print('transfer levels:', np.bincount(t[valid], minlength=4), 'loan levels (-1..
 months = snap.contract_months_left()
 check(np.isfinite(months[valid & (snap.contract_club_ptr != 0)]).mean() > 0.99, 'contract months read for players with a contract')
 free = valid & (snap.club_ptr == 0)
-check((t[free] == I.INTERESTED).all(), 'free agents: transfer interested')
+check((t[free & (snap.rep[:, 1] <= snap.stature()[1][snap.home_club_ptr] + I.FREE_AGENT_BONUS - 1000)
+       & (snap.rep[:, 2] <= snap.club_reputation() + I.TOO_GOOD_MARGIN)] >= I.PERSUADABLE).all(),
+      'free agents well below the club in standing: keen')
+check((t[free & (snap.rep[:, 1] > snap.stature()[1][snap.home_club_ptr] + I.FREE_AGENT_BONUS + 2000)] <= I.PERSUADABLE).all(),
+      'free agents far above the club in standing: not all keen')
 check((ln[free] == I.LOAN_IMPOSSIBLE).all(), 'free agents: loan impossible')
 on_loan = valid & (snap.loan_club_ptr != 0)
 check((ln[on_loan] == I.LOAN_IMPOSSIBLE).all(), 'players out on loan: loan impossible')
