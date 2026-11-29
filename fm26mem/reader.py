@@ -20,6 +20,10 @@ OVERLAP = 4 * 1024 * 1024
 # A record cut short at the end of its memory block is still used when at least this much of it could
 # be read: every field the reader uses lies below it (the furthest, the previous club, ends at 0x250).
 PARTIAL_RECORD_MIN = 0x300
+# Some players (FM27: ~12k, e.g. ones who have announced their retirement) are stored 'split': the player half
+# (ratings, attributes, ability, condition...) lies SPLIT_SHIFT bytes before where the fixed layout puts it
+# relative to the person half (name, ID, contract...). See Snapshot split handling.
+SPLIT_SHIFT = 0xF8
 
 
 class FMNotRunning(RuntimeError):
@@ -190,10 +194,11 @@ def _rel_type(pair):
 class Snapshot:
     """Everything decoded from one scan of the process."""
 
-    def __init__(self, proc, N, addrs, info):
+    def __init__(self, proc, N, addrs, info, split=None):
         self.proc = proc
         self.N = N
         self.addrs = addrs
+        self.split = np.zeros(len(N), dtype=bool) if split is None else split   # player half stored SPLIT_SHIFT earlier
         self.info = info
         self.batch = BatchReader(proc)
         self._club_cache = {}
@@ -875,6 +880,7 @@ class Snapshot:
         bytes from the sharpness to the player ID. A record whose ID no longer matches (its page moved, another save
         was loaded) keeps the values from the scan. Returns how many players were refreshed."""
         idx = np.asarray(idx, dtype=np.int64)
+        idx = idx[~self.split[idx]] if len(idx) else idx      # a split record's halves aren't contiguous: keep the scan's values
         if not len(idx):
             return 0
         lo = L.OFF_SHARPNESS
@@ -1180,6 +1186,55 @@ class FM26Reader:
             raise error
         return best
 
+    def _scan_split(self, proc, vt, known, lo, hi):
+        """Records whose player half sits SPLIT_SHIFT bytes before the usual place (see SPLIT_SHIFT).
+
+        The normal scan finds records by their player vtable repeating one record apart; a split record is
+        not on that grid, so it is looked for on its own: a player-half vtable (`vt`) that is not a known record start,
+        whose person half (SPLIT_SHIFT bytes on) looks like a real one - engine vtable, a used tag, a plausible
+        birth date, sane ratings and attributes. The two halves are joined into one ordinary 968-byte row;
+        its address is the person half's, which is what contracts and loans point back at."""
+        empty = (np.empty((0, L.RECORD_SIZE), dtype=np.uint8), np.empty(0, dtype=np.int64))
+        tasks = []
+        for base, size, _prot, _t in proc.regions(types=(MEM_PRIVATE, MEM_MAPPED), writable_only=True, min_size=4096):
+            off = 0
+            while off < size:
+                tasks.append((base + off, min(CHUNK + 16, size - off)))
+                off += CHUNK
+
+        def find(task):
+            addr, n = task
+            arr = proc.read(addr, n)
+            if arr is None or len(arr) < 16:
+                return None
+            q = arr[:len(arr) // 8 * 8].view(np.uint64)
+            k = np.flatnonzero(q[:-2] == np.uint64(vt)) if len(q) > 2 else np.empty(0, dtype=np.int64)
+            return (addr + k.astype(np.int64) * 8) if k.size else None
+
+        with ThreadPoolExecutor(max_workers=min(8, (os.cpu_count() or 4))) as ex:
+            found = [r for r in ex.map(find, tasks) if r is not None]
+        if not found:
+            return empty
+        cand = np.unique(np.concatenate(found))
+        cand = cand[~np.isin(cand, np.fromiter(known, dtype=np.int64, count=len(known)))]
+        if not len(cand):
+            return empty
+        tail = L.RECORD_SIZE - L.PRE
+        rows, ok = gather(proc, cand.astype(np.uint64), SPLIT_SHIFT + L.PRE + tail)
+        player = rows[:, :L.PRE]
+        person = rows[:, SPLIT_SHIFT + L.PRE:SPLIT_SHIFT + L.PRE + tail]
+        row = np.concatenate([player, person], axis=1)
+        pv = np.ascontiguousarray(person[:, 0:8]).view('<u8').ravel()
+        tag = np.ascontiguousarray(row[:, L.OFF_TAG:L.OFF_TAG + 4]).view('<u4').ravel()
+        dday = np.ascontiguousarray(row[:, L.OFF_DOB:L.OFF_DOB + 2]).view('<u2').ravel().astype(np.int32)
+        dyear = np.ascontiguousarray(row[:, L.OFF_DOB + 2:L.OFF_DOB + 4]).view('<u2').ravel().astype(np.int32)
+        ca = np.ascontiguousarray(row[:, L.OFF_CA:L.OFF_CA + 2]).view('<u2').ravel()
+        good = (ok & (pv >= np.uint64(lo)) & (pv < np.uint64(hi)) & (tag != L.TAG_UNUSED)
+                & (dyear >= 1960) & (dyear <= 2015) & (dday >= 1) & (dday <= 366)
+                & (row[:, L.OFF_ATTRS:L.OFF_ATTRS + 54].max(axis=1) <= 100)
+                & (row[:, L.OFF_RATINGS:L.OFF_RATINGS + 15].max(axis=1) <= 20) & (ca <= 200))
+        return row[good], cand[good] + SPLIT_SHIFT
+
     def _scan(self, proc):
         t0 = time.time()
         eng = proc.modules().get(ENGINE_DLL)
@@ -1298,7 +1353,18 @@ class FM26Reader:
             'scanned_mb': int(total_bytes / 1048576), 'pages': len(runs),
             'scan_ms': int((t_scan - t0) * 1000), 'read_ms': int((t_read - t_scan) * 1000),
         }
-        snap = Snapshot(proc, N, bases, info)
+        split = np.zeros(len(N), dtype=bool)
+        t_s = time.time()
+        # the vtable that starts a player half (the scan above locked onto the person one, 0x140 further on)
+        heads, hcounts = np.unique(np.ascontiguousarray(N[::50, 0:8]).view('<u8').ravel(), return_counts=True)
+        N2, b2 = self._scan_split(proc, int(heads[int(np.argmax(hcounts))]), set(bases.tolist()), lo, hi)
+        if len(N2):
+            N = np.concatenate([N, N2])
+            bases = np.concatenate([bases, b2])
+            split = np.concatenate([split, np.ones(len(N2), dtype=bool)])
+        info['split_players'] = int(len(N2))
+        info['split_ms'] = int((time.time() - t_s) * 1000)
+        snap = Snapshot(proc, N, bases, info, split)
         snap.validate()
         with ThreadPoolExecutor(max_workers=2) as ex:      # names and clubs are independent reads
             for f in [ex.submit(snap.resolve_names), ex.submit(snap.resolve_clubs)]:
