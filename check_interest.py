@@ -23,4 +23,9 @@ for n in sys.argv[1:]:
         print('  his own standing - %d bonus = %d  vs my stature %.0f  -> step %.0f' % (
             I.FREE_AGENT_BONUS, s.rep[i, 1] - I.FREE_AGENT_BONUS, my_st, s.rep[i, 1] - I.FREE_AGENT_BONUS - my_st))
         print('  ambition %d  loyalty %d  value %s  months left %s' % (s.personality[i, 1], s.personality[i, 2], s.value[i], ml))
+        pc = int.from_bytes(bytes(s.N[i][L.OFF_PREV_CLUB:L.OFF_PREV_CLUB + 8]), 'little')
+        pname = s.club_names([pc]).get(pc, '?') if pc else '-'
+        pst = by_club.get(np.uint64(pc)) if pc else None
+        pst = by_club.get(pc) if pst is None and pc else pst
+        print('  previous club: %s  (stature %s)' % (pname, ('%.0f' % pst) if pst is not None else '?'))
         print('  estimate: transfer=%s  loan=%s' % (I.LABELS[int(t[i])], I.LABELS[int(ln[i])]))
