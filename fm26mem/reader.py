@@ -426,6 +426,57 @@ class Snapshot:
         self.valid[losers] = False
         self.info['duplicates'] = int(len(losers))
 
+    def rescue_retiring(self):
+        """Bring back players who have announced their retirement but are still at the human club.
+
+        The game wipes such a player's ID (0xFFFFFFFF, the same as a real retirement) and clears the
+        contract pointer in his record, yet his contract objects stay in memory, still pointing back at
+        him and at his club. A player who has really retired has none. So: of the ID-wiped records that
+        carry the human-club flag, the ones that something owned by them ties to a club the human
+        manager's squad belongs to are still players there. Only a handful of records are examined."""
+        self.info['rescued'] = 0
+        cand = np.flatnonzero(self.dob_ok & (self.tags != L.TAG_UNUSED) & (self.ids == L.ID_NONE) & self.my_squad)
+        flagged = self.my_squad & self.valid & (self.club_ptr != 0)
+        if not len(cand) or not flagged.any():
+            return
+        vals, counts = np.unique(self.club_ptr[flagged], return_counts=True)
+        clubs = {int(v) for v, c in zip(vals, counts) if c >= 10}
+        if not clubs:
+            return
+        person = {int(self.addrs[i]) + L.PRE: int(i) for i in cand}
+        targets = np.array(sorted(person), dtype=np.uint64)
+        refs = []                                        # (object start, candidate index)
+        for base, size, _p, _t in self.proc.regions(types=(MEM_PRIVATE, MEM_MAPPED), writable_only=True,
+                                                    min_size=4096):
+            off = 0
+            while off < size:
+                n = min(CHUNK + 16, size - off)
+                arr = self.proc.read(base + off, n)
+                if arr is not None and len(arr) >= 8:
+                    q = arr[:len(arr) // 8 * 8].view(np.uint64)
+                    for k in np.flatnonzero(np.isin(q, targets)):
+                        refs.append((base + off + int(k) * 8 - L.OWNER_PTR, person[int(q[k])]))
+                off += CHUNK
+        if not refs:
+            return
+        objs = np.array([r[0] for r in refs], dtype=np.uint64)
+        club, owner = self._chain_club(objs)
+        rescued = {}
+        for (o, i), c, ow in zip(refs, club.tolist(), owner.tolist()):
+            if int(c) in clubs and int(ow) == int(self.addrs[i]) + L.PRE:
+                rescued.setdefault(i, int(c))
+        idc = _u32(self.N, L.OFF_ID_COPY)
+        for i, c in rescued.items():
+            self.valid[i] = True
+            self.ids[i] = idc[i]                          # the person ID survives the wipe
+            self.club_ptr[i] = c
+            self.contract_club_ptr[i] = c
+            age = self.game_year - self.dob_year[i] - (1 if self.game_day < self.dob_day[i] else 0)
+            self.age[i] = age
+        self.retired -= len(rescued)
+        self.info['rescued'] = len(rescued)
+        self.info['rescued_names'] = [self.names[i] for i in rescued]
+
     def resolve_membership(self, home_override=None):
         """Who is really at the human manager's club right now.
 
@@ -1255,6 +1306,7 @@ class FM26Reader:
         snap.resolve_duplicates()
         if int(snap.valid.sum()) < 1000:
             raise LayoutError('Only %d usable player records found - is a save fully loaded?' % int(snap.valid.sum()))
+        snap.rescue_retiring()
         snap.resolve_membership()
         info['total_ms'] = int((time.time() - t0) * 1000)
         info['players'] = int(snap.valid.sum())
