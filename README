@@ -60,8 +60,9 @@ England's "0-19 (1 year)", ...) are not offered.
 **Import List tab:** paste (or choose) a player list exported from the game, in CSV. The export can have any
 columns; only *Player*, *Age* and *Position* are used. Each player is found in the whole game database by name and
 age (position tells namesakes apart; accents and capitals don't matter), then shown with his club, CA, PA, the
-positions he is rated at, his best role and match-engine impact. Click a row for every attribute and every
-position's best role. Players it can't place are marked ("Not found", "Several match", "Age differs", "Position
+positions he is rated at, his fit for the roles set in your tactic (the best slot for him, or the one you pick
+under *Compare for*) and match-engine impact. Click a row for every attribute and his fit in every position of
+your tactic. Players it can't place are marked ("Not found", "Several match", "Age differs", "Position
 differs") rather than guessed at. *Download results* saves the table as a CSV.
 
 **Max players:** leave it blank (the default) and the pool loads **every player

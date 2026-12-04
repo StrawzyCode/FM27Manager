@@ -2054,7 +2054,7 @@
   // The export can have any columns; only the player's name, age and position are used. Each player is found in the
   // game database by name + age (+ position to tell namesakes apart), then rated like everyone else in the app.
 
-  const importState = { text: '', status: '', loading: false, results: null, sort: 'order', open: new Set() };
+  const importState = { text: '', status: '', loading: false, results: null, sort: 'order', open: new Set(), slot: 'tactic' };
   const RATING_POS_LABELS = ['GK', '', 'D (L)', 'D (C)', 'D (R)', 'DM', 'M (L)', 'M (C)', 'M (R)', 'AM (L)', 'AM (C)', 'AM (R)', 'ST', 'WB (L)', 'WB (R)'];
 
   /** Rows of cells from CSV text: quotes, doubled quotes, CRLF and a BOM are handled. */
@@ -2154,25 +2154,62 @@
     });
   }
 
+  /** The slots of the current tactic, in pitch order (goalkeeper first), each with its in/out of possession roles. */
+  function importSlots() {
+    return inPitchOrder(Object.values(grid), slot => slot.positionCode).map(slot => ({ slot, role: slotRole(slot) }));
+  }
+
+  /** Each player scored for the roles set in every slot of the tactic; `fit` is the slot being compared (the best one
+   *  for him, or the one picked in the "Compare for" menu). */
   function importRows() {
     const options = rankOptions();
+    const slots = importSlots();
+    if (importState.slot !== 'tactic' && !slots.some(x => x.slot.positionCode === importState.slot)) importState.slot = 'tactic';
     const rows = (importState.results || []).map((r, i) => {
       const p = r.player;
-      const ov = p ? computePlayerPositionOverview(p, options)[0] : null;
+      let scored = [], fit = null;
+      if (p) {
+        scored = slots.map(x => Object.assign({}, x, { res: calculateSlotScore(p, x.slot, options) }));
+        if (importState.slot === 'tactic') {
+          scored.forEach(x => { if (x.res.score !== null && (!fit || x.res.score > fit.res.score)) fit = x; });
+        } else {
+          fit = scored.find(x => x.slot.positionCode === importState.slot) || null;
+        }
+      }
       const impact = p ? engineFit20(p) : null;
-      return { i, r, p, ov, score: ov && ov.score !== null ? ov.score : null, impact: impact === null ? null : impact * 5 };
+      return { i, r, p, scored, fit, score: fit && fit.res.score !== null ? fit.res.score : null, impact: impact === null ? null : impact * 5 };
     });
     const by = { pa: x => x.p ? x.p.pa : -1, ca: x => x.p ? x.p.ca : -1, score: x => x.score === null ? -1 : x.score, impact: x => x.impact === null ? -1 : x.impact };
     if (by[importState.sort]) rows.sort((a, b) => by[importState.sort](b) - by[importState.sort](a));
     return rows;
   }
 
+  /** Every slot of the tactic for one player: the roles set there, his fit, and how at home he is in that position. */
+  function buildImportTacticPanel(scored) {
+    const panel = document.createElement('div');
+    panel.className = 'panel';
+    const list = scored.slice().sort((a, b) => (b.res.score === null ? -1 : b.res.score) - (a.res.score === null ? -1 : a.res.score));
+    const rows = list.map(x => x.res.score === null
+      ? `<tr><td>${esc(posLabelOf(x.slot.positionCode))}</td><td colspan="4" style="color:var(--muted)">No attribute data for these roles</td></tr>`
+      : `<tr><td>${esc(posLabelOf(x.slot.positionCode))}</td><td>${esc(x.role.ip.name)}</td><td>${esc(x.role.oop.name)}</td>
+          <td><span class="score-pill">${x.res.score.toFixed(1)}</span></td><td>${famTagHtml(x.res.familiarity)}</td></tr>`).join('');
+    panel.innerHTML = `
+      <div class="panel-head"><h2>Fit for your tactic</h2></div>
+      <p class="hint">His fit for the exact in- and out-of-possession roles set in each position of your tactic, best first. Playing out of his usual position lowers the score.</p>
+      <div class="table-wrap"><table class="results-table">
+        <thead><tr><th>Position</th><th>In possession</th><th>Out of possession</th><th>Fit</th><th>Familiarity</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="5" style="color:var(--muted)">Pick some positions on the pitch on the left first.</td></tr>'}</tbody>
+      </table></div>`;
+    return panel;
+  }
+
   function importCsv(rows) {
     const q = v => '"' + String(v === undefined || v === null ? '' : v).replace(/"/g, '""') + '"';
-    const lines = [['Player', 'Age', 'Club', 'Position', 'CA', 'PA', 'Best role', 'Role score', 'Impact', 'Match', 'Note'].map(q).join(',')];
-    rows.forEach(({ r, p, ov, score, impact }) => {
+    const lines = [['Player', 'Age', 'Club', 'Position', 'CA', 'PA', 'Tactic slot', 'Role', 'Fit', 'Impact', 'Match', 'Note'].map(q).join(',')];
+    rows.forEach(({ r, p, fit, score, impact }) => {
       lines.push([r.src.name, r.src.age, p ? p.raw['Club'] : '', p ? p.info.Position : r.src.position, p ? p.ca : '', p ? p.pa : '',
-        ov && score !== null ? `${ov.role.ip.name} / ${ov.role.oop.name}` : '', score === null ? '' : score.toFixed(1),
+        fit && score !== null ? posLabelOf(fit.slot.positionCode) : '', fit && score !== null ? `${fit.role.ip.name} / ${fit.role.oop.name}` : '',
+        score === null ? '' : score.toFixed(1),
         impact === null ? '' : impact.toFixed(1), r.status, r.note].map(q).join(','));
     });
     return lines.join('\r\n');
@@ -2188,7 +2225,7 @@
     const rows = importRows();
     const posChips = p => (p.ratings || []).map((v, k) => ({ v, k })).filter(x => x.v >= 10 && RATING_POS_LABELS[x.k])
       .sort((a, b) => b.v - a.v).map(x => `<span>${RATING_POS_LABELS[x.k]} ${x.v}</span>`).join('');
-    const body = rows.map(({ i, r, p, ov, score, impact }) => {
+    const body = rows.map(({ i, r, p, fit, score, impact }) => {
       const open = importState.open.has(i);
       const mark = r.status === 'none' ? `<span class="match-note bad" title="${esc(r.note)}">Not found</span>`
         : (r.status === 'exact' ? '' : `<span class="match-note" title="${esc(r.note)}">${r.status === 'ambiguous' ? 'Several match' : (r.status === 'age' ? 'Age differs' : (r.status === 'pos' ? 'Position differs' : 'Name differs'))}</span>`);
@@ -2204,7 +2241,7 @@
         <td>${p.ca || '—'}</td>
         <td><strong>${p.pa || '—'}</strong></td>
         <td class="pos-chips">${posChips(p)}</td>
-        <td>${ov && score !== null ? `${esc(ov.role.ip.name)} <span class="muted-inline">/ ${esc(ov.role.oop.name)}</span> <span class="score-pill">${score.toFixed(1)}</span>` : '—'}</td>
+        <td>${fit && score !== null ? `<strong>${esc(posLabelOf(fit.slot.positionCode))}</strong> ${esc(fit.role.ip.name)} <span class="muted-inline">/ ${esc(fit.role.oop.name)}</span> <span class="score-pill">${score.toFixed(1)}</span> ${famTagHtml(fit.res.familiarity)}` : '—'}</td>
         <td>${impactHtml(p)}</td>
         <td>${open ? '▾' : '▸'}</td>
       </tr>${open ? `<tr class="import-detail" data-detail="${i}"><td colspan="11"></td></tr>` : ''}`;
@@ -2213,21 +2250,24 @@
     box.innerHTML = `
       <div class="panel">
         <div class="panel-head"><h2>Import List</h2></div>
-        <p class="hint">Paste a player list exported from the game (CSV), or choose the file. Any columns are fine: only <strong>Player</strong>, <strong>Age</strong> and <strong>Position</strong> are used to find each player in the game, then every player is rated here. Click a row for his attributes and every position's best role.</p>
+        <p class="hint">Paste a player list exported from the game (CSV), or choose the file. Any columns are fine: only <strong>Player</strong>, <strong>Age</strong> and <strong>Position</strong> are used to find each player in the game, then every player is rated here. Each is scored for the roles set in your tactic (the pitch on the left). Click a row for his attributes and his fit in every position of it.</p>
         <div class="import-box">
           <textarea id="importText" placeholder="Inf,Player,Nation,Club,World Reputation,Position,Age,Effectiveness&#10;Ctr,Alie Sesay,SLE,Precision,1.0,D (C) No-Nonsense Centre-Back,33,6/11">${esc(importState.text)}</textarea>
           <div class="import-actions">
             <input type="file" id="importFile" accept=".csv,.txt,.rtf" style="max-width:240px">
             <button type="button" class="btn btn-sm btn-primary" id="importGo"${importState.loading ? ' disabled' : ''}>Look up</button>
+            <label class="filter-toggle" style="margin:0" title="Score every player for the roles set in one position of your tactic, or for whichever position of it suits him best">Compare for
+              <select id="importSlot"><option value="tactic"${importState.slot === 'tactic' ? ' selected' : ''}>Best position in my tactic</option>${importSlots().map(x =>
+                `<option value="${esc(x.slot.positionCode)}"${importState.slot === x.slot.positionCode ? ' selected' : ''}>${esc(posLabelOf(x.slot.positionCode))} — ${esc(x.role.name)}</option>`).join('')}</select></label>
             <label class="filter-toggle" style="margin:0">Sort
-              <select id="importSort">${[['order', 'Export order'], ['pa', 'Potential'], ['ca', 'Current ability'], ['score', 'Best role score'], ['impact', 'Impact']]
+              <select id="importSort">${[['order', 'Export order'], ['pa', 'Potential'], ['ca', 'Current ability'], ['score', 'Tactic fit'], ['impact', 'Impact']]
                 .map(([v, l]) => `<option value="${v}"${v === importState.sort ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
             <button type="button" class="btn btn-sm" id="importDownload"${rows.length ? '' : ' disabled'}>Download results (CSV)</button>
             <span class="hint" style="margin:0">${esc(importState.status)}</span>
           </div>
         </div>
         <div class="table-wrap"><table class="results-table">
-          <thead><tr><th>#</th><th>Player</th><th>Age</th><th>Club</th><th>Position</th><th>CA</th><th>PA</th><th title="Position familiarity 10-20, as the game lists it">Positions</th><th>Best role</th><th title="Match-engine fit (0-100): attributes weighted by what they were worth in FM27 matches (Fm-Match-Lab)">Impact</th><th></th></tr></thead>
+          <thead><tr><th>#</th><th>Player</th><th>Age</th><th>Club</th><th>Position</th><th>CA</th><th>PA</th><th title="Position familiarity 10-20, as the game lists it">Positions</th><th title="His fit for the roles set in your tactic">Fit for your tactic</th><th title="Match-engine fit (0-100): attributes weighted by what they were worth in FM27 matches (Fm-Match-Lab)">Impact</th><th></th></tr></thead>
           <tbody>${body || '<tr><td colspan="11" style="color:var(--muted)">Paste a list above and press Look up.</td></tr>'}</tbody>
         </table></div>
       </div>`;
@@ -2239,7 +2279,7 @@
         const wrap = document.createElement('div');
         wrap.appendChild(buildAttributesPanel(row.p));
         wrap.appendChild(buildEnginePanel(row.p));
-        wrap.appendChild(buildPositionOverviewPanel(row.p));
+        wrap.appendChild(buildImportTacticPanel(row.scored));
         cell.appendChild(wrap);
       }
     });
@@ -2254,6 +2294,7 @@
       reader.readAsText(f);
     });
     box.querySelector('#importGo').addEventListener('click', () => { importState.text = text.value; importLookup(); });
+    box.querySelector('#importSlot').addEventListener('change', (e) => { importState.slot = e.target.value; renderImportList(); });
     box.querySelector('#importSort').addEventListener('change', (e) => { importState.sort = e.target.value; renderImportList(); });
     box.querySelector('#importDownload').addEventListener('click', () => {
       const blob = new Blob([importCsv(rows)], { type: 'text/csv;charset=utf-8' });
