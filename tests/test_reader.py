@@ -63,6 +63,19 @@ check((ln[on_loan] == I.LOAN_IMPOSSIBLE).all(), 'players out on loan: loan impos
 too_good = valid & (snap.rep[:, 2] > snap.club_reputation() + I.TOO_GOOD_MARGIN)
 check((t[too_good] == 0).all() and (ln[too_good] <= 0).all(), 'too-good players never interested')
 
+# --- Import List: matching an exported list against the database
+sq = snap.squad_indices()
+a = int(sq[0])
+nm, ag = snap.names[a], int(snap.age[a])
+acc = nm.replace('a', '\u00e1', 1) if 'a' in nm else nm
+got = snap.lookup([{'name': nm, 'age': ag, 'pos': []}, {'name': nm.upper(), 'age': ag + 1, 'pos': []},
+                   {'name': nm, 'age': ag + 20, 'pos': []}, {'name': 'Zzzz Nobodyatall', 'age': 20, 'pos': []},
+                   {'name': acc, 'age': ag, 'pos': []}])
+check(got[0][0] is not None and snap.names[got[0][0]] == nm and got[0][1] in ('exact', 'ambiguous'), 'lookup: name + age finds him (%s)' % got[0][1])
+check(got[1][0] is not None and snap.names[got[1][0]] == nm, 'lookup: case-insensitive, and a stale export one year out still matches')
+check(got[2][0] is None and got[2][1] == 'none', 'lookup: right name but the wrong age is not a match')
+check(got[3][0] is None, 'lookup: unknown name is not found')
+
 idx_q = lambda **kw: snap.query(exclude_squad=True, limit=10 ** 9, **kw)  # noqa: E731
 everyone = idx_q()
 tl = idx_q(interest_mode='tl', interest_level=3)

@@ -286,6 +286,23 @@
     return players.map(toEnginePlayer);
   }
 
+  // An exported list of players -> the same players found in the game database: [{status, note, candidates, player}]
+  async function fetchLookup(list) {
+    let res;
+    try {
+      res = await fetch('/api/lookup', {
+        method: 'POST', cache: 'no-store', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ players: list }),
+      });
+    } catch (e) {
+      throw new Error(LOST_CONTACT);
+    }
+    let body = null;
+    try { body = await res.json(); } catch (e) { /* ignore */ }
+    if (!res.ok) throw new Error((body && body.error) || res.statusText);
+    return body.results.map((r) => Object.assign({}, r, { player: r.player ? toEnginePlayer(r.player) : null }));
+  }
+
   async function loadPool() {
     const btn = $('poolLoadBtn');
     const get = (id) => ($(id) ? $(id).value.trim() : '');
@@ -422,7 +439,7 @@
     }
     meta = await api('/api/meta');
     startHeartbeat();
-    window.FM26Live = { fetchTop };
+    window.FM26Live = { fetchTop, fetchLookup };
     setGame(status.game);
     document.body.classList.add('memory-mode');
     if ($('livePanel')) $('livePanel').hidden = false;

@@ -141,6 +141,34 @@ class Handler(BaseHTTPRequestHandler):
         self._send(code, json.dumps(obj, separators=(',', ':'), ensure_ascii=False))
 
     def do_POST(self):
+        url = urlparse(self.path)
+        if url.path == '/api/lookup':                 # an exported list of players, matched against the whole database
+            try:
+                n = int(self.headers.get('Content-Length') or 0)
+                body = json.loads(self.rfile.read(n).decode('utf-8')) if n else {}
+                snap = STATE.reader.snapshot
+                if snap is None:
+                    return self._json({'error': STATE.error or 'Not scanned yet.'}, 409)
+                queries = body.get('players') or []
+                if not isinstance(queries, list) or len(queries) > 2000:
+                    return self._json({'error': 'send a list of at most 2000 players'}, 400)
+                clean = []
+                for item in queries:
+                    age = item.get('age')
+                    clean.append({'name': str(item.get('name', ''))[:120],
+                                  'age': int(age) if isinstance(age, (int, float)) and age > 0 else None,
+                                  'pos': [str(c) for c in (item.get('pos') or [])][:14]})
+                with STATE.lock:
+                    found = snap.lookup(clean)
+                    idx = [m[0] for m in found if m[0] is not None]
+                    payload = dict(zip(idx, players_payload(idx))) if idx else {}
+                    rows = [{'status': st, 'note': note, 'candidates': nc,
+                             'player': payload.get(i) if i is not None else None}
+                            for i, st, note, nc in found]
+                return self._json({'results': rows})
+            except Exception as e:
+                traceback.print_exc()
+                return self._json({'error': str(e)}, 500)
         self.do_GET()
 
     def do_GET(self):

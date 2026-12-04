@@ -3,6 +3,7 @@ import datetime
 import os
 import re
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -191,6 +192,18 @@ def _rel_type(pair):
     return (pair[0] << 8) | pair[1]
 
 
+def _norm_name(text):
+    """Lower-case, accent-free, punctuation-free form of a name, for matching an export against the game."""
+    t = unicodedata.normalize('NFKD', text or '')
+    t = ''.join(c for c in t if not unicodedata.combining(c)).lower()
+    t = re.sub(r"[-_.']", ' ', t)
+    return ' '.join(re.sub(r'[^a-z0-9 ]', '', t).split())
+
+
+POSITION_RATING_INDEX = {'GK': 0, 'DL': 2, 'DC': 3, 'DR': 4, 'DM': 5, 'ML': 6, 'MC': 7, 'MR': 8,
+                         'AML': 9, 'AMC': 10, 'AMR': 11, 'ST': 12, 'WBL': 13, 'WBR': 14}
+
+
 class Snapshot:
     """Everything decoded from one scan of the process."""
 
@@ -328,6 +341,7 @@ class Snapshot:
                 if s is not None:
                     table[e] = s
         first, last, common = ([table.get(int(p), '') if p else '' for p in col.tolist()] for col in self.ptr_name)
+        self.first_names, self.last_names, self.common_names = first, last, common
         self.names = [c if c else ('%s %s' % (f, l)).strip() for f, l, c in zip(first, last, common)]
         self.info['names_ms'] = int((time.time() - t0) * 1000)
 
@@ -967,6 +981,72 @@ class Snapshot:
         out = {ST_LABELS[c]: int((s == c).sum()) for c in (ST_CURRENT, ST_LOAN_IN, ST_LOAN_OUT, ST_GONE)}
         # of the flagged players who are no longer here, those who now belong to another club
         out['moved'] = int(((self.squad_status == ST_GONE) & self.valid & (self.club_ptr != 0)).sum())
+        return out
+
+    # ------------------------------------------------------------ name lookup
+    def _name_index(self):
+        """{normalised name: [indices]} over every valid player, by his usual name and by first + last name; and
+        {surname + first initial: [indices]} for exports that spell a first name differently. Built once per scan."""
+        if getattr(self, '_names_idx', None) is None:
+            full, short = {}, {}
+            for i in np.flatnonzero(self.valid).tolist():
+                keys = {_norm_name(self.names[i]), _norm_name('%s %s' % (self.first_names[i], self.last_names[i]))}
+                for k in keys:
+                    if k:
+                        full.setdefault(k, []).append(i)
+                last = _norm_name(self.last_names[i] or self.names[i].split(' ')[-1])
+                first = _norm_name(self.first_names[i] or self.names[i])
+                if last and first:
+                    short.setdefault('%s|%s' % (last, first[0]), []).append(i)
+            self._names_idx = (full, short)
+        return self._names_idx
+
+    def lookup(self, queries):
+        """Match exported players (name, age, listed positions) to players in the game database.
+
+        Each query is {'name': str, 'age': int or None, 'pos': [codes like 'DC', 'WBR', 'ST']}. Candidates share his
+        normalised name (else his surname and first initial); the closest age wins (an export's age is today's, as ours
+        is, so equal is normal; one year out is allowed for a stale export), then the most listed positions he really
+        plays, then the higher potential. Returns [(index or None, status, note, number of candidates)]."""
+        full, short = self._name_index()
+        out = []
+        for q in queries:
+            name = _norm_name(q.get('name', ''))
+            age = q.get('age')
+            codes = [POSITION_RATING_INDEX[c] for c in q.get('pos', []) if c in POSITION_RATING_INDEX]
+            cands = list(full.get(name, []))
+            fuzzy = False
+            if not cands and name:
+                parts = name.split()
+                if len(parts) >= 2:
+                    cands = list(short.get('%s|%s' % (parts[-1], parts[0][0]), []))
+                    fuzzy = bool(cands)
+            if not cands:
+                out.append((None, 'none', 'no player with that name', 0))
+                continue
+
+            def key(i):
+                dage = abs(int(self.age[i]) - int(age)) if age is not None else 0
+                overlap = sum(1 for c in codes if self.ratings[i, c] >= L.POSITION_LISTED_AT)
+                return (dage, -overlap, -int(self.pa[i]), i)
+            cands.sort(key=key)
+            best = cands[0]
+            dage = key(best)[0]
+            if age is not None and dage > 1:
+                out.append((None, 'none', 'name found but %d is not his age (game says %d)' % (age, int(self.age[best])), len(cands)))
+                continue
+            close = [i for i in cands if key(i)[:2] == key(best)[:2]]
+            if codes and key(best)[1] == 0:                    # same name and age, but he plays none of the listed positions
+                status, note = 'pos', 'the export lists a different position from the one he plays in the game (%s)' % self.position_string(best)
+            elif len(close) > 1:
+                status, note = 'ambiguous', '%d players match name, age and positions; showing the highest potential' % len(close)
+            elif fuzzy:
+                status, note = 'fuzzy', 'matched on surname and first initial: %s' % self.names[best]
+            elif dage:
+                status, note = 'age', 'game says %d, export says %d' % (int(self.age[best]), age)
+            else:
+                status, note = 'exact', ''
+            out.append((best, status, note, len(cands)))
         return out
 
     def query(self, min_age=None, max_age=None, min_pa=None, min_ca=None, exclude_squad=True,

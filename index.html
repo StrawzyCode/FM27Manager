@@ -198,6 +198,7 @@
           <button type="button" class="tab-btn" id="tabBtnScouting" role="tab" aria-selected="false">Scouting</button>
           <button type="button" class="tab-btn" id="tabBtnWorld" role="tab" aria-selected="false">World</button>
           <button type="button" class="tab-btn" id="tabBtnMatchLab" role="tab" aria-selected="false" title="What FM27's match engine rewards, measured: Fm-Match-Lab's studies, with your squad checked against them">Match Lab</button>
+          <button type="button" class="tab-btn" id="tabBtnImport" role="tab" aria-selected="false" title="Import a list of players exported from the game and see their ratings">Import List</button>
         </div>
         <label class="filter-toggle">
           <input type="checkbox" id="relatedOnlyToggle">
@@ -337,6 +338,11 @@
       <!-- TAB: WORLD -->
       <div id="tabWorld" class="tab-panel" hidden>
         <div id="worldBody"></div>
+      </div>
+
+      <!-- TAB: IMPORT LIST -->
+      <div id="tabImport" class="tab-panel" hidden>
+        <div id="importBody"></div>
       </div>
 
       <!-- TAB: MATCH LAB -->
