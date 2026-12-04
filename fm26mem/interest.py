@@ -7,8 +7,10 @@ world reputation is more than ~100 above the club's own is ever offered, at any 
 that ceiling the estimate asks the questions a player would ask.
 
 Transfer (a permanent move) - "is this club a step up from where I am, and would I play?"
-  base level from the stature of his club against yours:
-    Interested    his club is clearly smaller than yours, or he has no club (free agent)
+  base level from the stature of his club against yours (a free agent has no club, so his own current
+  reputation, less FREE_AGENT_BONUS because he is out of work, stands in for it: a well-known free agent
+  will not sign for a much smaller club just because he is free):
+    Interested    his club is clearly smaller than yours
     Persuadable   about level with yours, or a small step either way
     Doubtful      a small step down for him
     Not           a big step down, or he is simply too good for the club
@@ -51,6 +53,10 @@ STEP_DOWN = 600               # at most this -> Doubtful; beyond -> not interest
 LOAN_STEP_UP = 300
 LOAN_STEP_LEVEL = 900
 LOAN_STEP_DOWN = 1500
+
+# A free agent has no club to compare, so his own current reputation stands in for his club's stature. He is
+# out of work, so he accepts a smaller club than a player at a club of the same size would: this many points.
+FREE_AGENT_BONUS = 400
 
 KEY_PLAYER_RANK = 5           # one of his club's 5 best (by current ability) = a key player
 REGULAR_RANK = 11             # one of its 11 best = a regular
@@ -95,13 +101,16 @@ def _levels(step, up, level, down):
 
 
 def classify(world_rep, stature, rank, ca, age, ambition, loyalty, months_left, on_loan,
-             same_nation, my_rep, my_stature, my_cas):
+             same_nation, my_rep, my_stature, my_cas, current_rep=None):
     """(transfer level, loan level) of every player, for a club of reputation `my_rep`, stature `my_stature`
     whose squad has current abilities `my_cas`. Levels are 0-3 (see the module doc); a loan level of -1
     means a loan is impossible. `months_left` is NaN where the contract end is unknown."""
     n = len(world_rep)
     free = np.isnan(stature)
-    step = np.where(free, -np.inf, stature - my_stature)                  # no club: keen to sign anywhere
+    if current_rep is None:                                               # old callers: free agents always keen
+        step = np.where(free, -np.inf, stature - my_stature)
+    else:                                                                 # a free agent is judged on his own standing
+        step = np.where(free, np.asarray(current_rep, dtype=np.float64) - FREE_AGENT_BONUS, stature) - my_stature
     cas = np.sort(np.asarray(my_cas, dtype=np.int64))[::-1]
     xi_ca = int(cas[min(MY_XI, len(cas)) - 1]) if len(cas) else 0
     squad_ca = int(cas[min(MY_SQUAD, len(cas)) - 1]) if len(cas) else 0
@@ -122,7 +131,8 @@ def classify(world_rep, stature, rank, ca, age, ambition, loyalty, months_left, 
     adj -= (ambition >= AMBITIOUS) & (step > STEP_UP)
     adj -= (loyalty >= VERY_LOYAL) & ~free
     transfer = np.clip(_levels(step, STEP_UP, STEP_LEVEL, STEP_DOWN) + np.clip(adj, -1, 1), NOT, INTERESTED)
-    transfer[free] = INTERESTED
+    if current_rep is None:
+        transfer[free] = INTERESTED
 
     # --- loan
     adj = np.zeros(n, dtype=np.int64)

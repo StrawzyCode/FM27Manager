@@ -28,6 +28,7 @@
   let grid = {};
   let activePosCode = null;
   let squad = null;
+  let fullSquad = [];                 // live squad before any hidden players are removed
   let scoutSquad = null;
   let currentTab = 'squadDepth';
 
@@ -109,6 +110,9 @@
     tabBtnYoungsters: document.getElementById('tabBtnYoungsters'),
     tabBtnWorld: document.getElementById('tabBtnWorld'),
     tabBtnMatchLab: document.getElementById('tabBtnMatchLab'),
+    tabBtnImport: document.getElementById('tabBtnImport'),
+    tabImport: document.getElementById('tabImport'),
+    importBody: document.getElementById('importBody'),
     tabTactics: document.getElementById('tabTactics'),
     tabTeamInfo: document.getElementById('tabTeamInfo'),
     tabYoungsters: document.getElementById('tabYoungsters'),
@@ -673,6 +677,7 @@
     else if (currentTab === 'youngsters') renderYoungsters();
     else if (currentTab === 'world') renderWorld();
     else if (currentTab === 'matchLab') renderMatchLab();
+    else if (currentTab === 'importList') renderImportList();
   }
 
   // --- View Renderers ---
@@ -2045,6 +2050,268 @@
     box.querySelector('#worldNation').addEventListener('keydown', (e) => { if (e.key === 'Enter') { read(); worldLoad(); } });
   }
 
+  // --- Import List: look up a list of players exported from the game and show their ratings ---
+  // The export can have any columns; only the player's name, age and position are used. Each player is found in the
+  // game database by name + age (+ position to tell namesakes apart), then rated like everyone else in the app.
+
+  const importState = { text: '', status: '', loading: false, results: null, sort: 'order', open: new Set(), slot: 'tactic' };
+  const RATING_POS_LABELS = ['GK', '', 'D (L)', 'D (C)', 'D (R)', 'DM', 'M (L)', 'M (C)', 'M (R)', 'AM (L)', 'AM (C)', 'AM (R)', 'ST', 'WB (L)', 'WB (R)'];
+
+  /** Rows of cells from CSV text: quotes, doubled quotes, CRLF and a BOM are handled. */
+  function parseCsvText(text) {
+    const rows = [];
+    let row = [], cell = '', quoted = false;
+    const src = String(text || '').replace(/^﻿/, '');
+    for (let i = 0; i < src.length; i++) {
+      const c = src[i];
+      if (quoted) {
+        if (c === '"' && src[i + 1] === '"') { cell += '"'; i++; }
+        else if (c === '"') quoted = false;
+        else cell += c;
+      } else if (c === '"') quoted = true;
+      else if (c === ',') { row.push(cell); cell = ''; }
+      else if (c === '\n' || c === '\r') {
+        if (c === '\r' && src[i + 1] === '\n') i++;
+        row.push(cell); cell = '';
+        if (row.some(x => x.trim() !== '')) rows.push(row);
+        row = [];
+      } else cell += c;
+    }
+    row.push(cell);
+    if (row.some(x => x.trim() !== '')) rows.push(row);
+    return rows;
+  }
+
+  /** The pitch positions a game position string lists: "D (RC), WB (R), DM, M (C) Unknown" -> DR DC WBR DM MC. */
+  function exportPositionCodes(text) {
+    const out = new Set();
+    String(text || '').split(',').forEach(part => {
+      const m = part.trim().match(/^((?:GK|DM|WB|AM|ST|D|M)(?:\/(?:GK|DM|WB|AM|ST|D|M))*)\s*(?:\(([RLC]+)\))?/i);
+      if (!m) return;
+      const sides = (m[2] || '').toUpperCase().split('');
+      m[1].toUpperCase().split('/').forEach(group => {
+        if (group === 'GK') out.add('GK');
+        else if (group === 'DM') out.add('DM');
+        else if (group === 'ST') out.add('ST');
+        else if (group === 'WB') sides.filter(x => x !== 'C').forEach(x => out.add('WB' + x));
+        else if (group === 'D') sides.forEach(x => out.add('D' + x));
+        else if (group === 'M') sides.forEach(x => out.add('M' + x));
+        else if (group === 'AM') sides.forEach(x => out.add('AM' + x));
+      });
+    });
+    return [...out];
+  }
+
+  /** {players, problem}: the name / age / position of every row of an export (header found by its Player or Name column). */
+  function parseExportList(text) {
+    const rows = parseCsvText(text);
+    const norm = t => String(t || '').trim().toLowerCase();
+    const hi = rows.findIndex(r => r.some(c => ['player', 'name'].includes(norm(c))));
+    if (hi < 0) return { players: [], problem: 'Could not find a "Player" (or "Name") column. The first line of the export should be the column headings.' };
+    const head = rows[hi].map(norm);
+    const col = names => head.findIndex(h => names.includes(h));
+    const ni = col(['player', 'name']), ai = col(['age']), pi = col(['position', 'pos', 'positions']);
+    const seen = new Set();
+    const players = [];
+    rows.slice(hi + 1).forEach(r => {
+      const name = (r[ni] || '').trim();
+      if (!name) return;
+      const age = ai >= 0 ? parseInt(r[ai], 10) : NaN;
+      const position = pi >= 0 ? (r[pi] || '').trim() : '';
+      const key = `${name}|${age}|${position}`;
+      if (seen.has(key)) return;                       // the same player listed twice
+      seen.add(key);
+      players.push({ name, age: Number.isFinite(age) ? age : null, position, pos: exportPositionCodes(position) });
+    });
+    const missing = [];
+    if (ai < 0) missing.push('Age');
+    if (pi < 0) missing.push('Position');
+    return { players, problem: missing.length ? `No ${missing.join(' / ')} column found; matching will use the name${ai < 0 ? '' : ' and age'} only, so namesakes may be mixed up.` : '' };
+  }
+
+  function importLookup() {
+    const live = window.FM26Live;
+    if (!live || importState.loading) return;
+    const parsed = parseExportList(importState.text);
+    if (!parsed.players.length) {
+      importState.status = parsed.problem || 'No players found in that text.';
+      renderImportList();
+      return;
+    }
+    importState.loading = true;
+    importState.open = new Set();
+    importState.status = `Looking up ${parsed.players.length} players…` + (parsed.problem ? ' ' + parsed.problem : '');
+    renderImportList();
+    live.fetchLookup(parsed.players.map(p => ({ name: p.name, age: p.age, pos: p.pos }))).then(results => {
+      importState.results = results.map((r, i) => Object.assign({}, r, { src: parsed.players[i] }));
+      const found = results.filter(r => r.player).length;
+      importState.status = `${found} of ${results.length} players found in the game` + (parsed.problem ? '. ' + parsed.problem : '.');
+    }).catch(e => {
+      importState.status = 'Could not look them up: ' + e.message;
+    }).finally(() => {
+      importState.loading = false;
+      if (currentTab === 'importList') renderImportList();
+    });
+  }
+
+  /** The slots of the current tactic, in pitch order (goalkeeper first), each with its in/out of possession roles. */
+  function importSlots() {
+    return inPitchOrder(Object.values(grid), slot => slot.positionCode).map(slot => ({ slot, role: slotRole(slot) }));
+  }
+
+  /** Each player scored for the roles set in every slot of the tactic; `fit` is the slot being compared (the best one
+   *  for him, or the one picked in the "Compare for" menu). */
+  function importRows() {
+    const options = rankOptions();
+    const slots = importSlots();
+    if (importState.slot !== 'tactic' && !slots.some(x => x.slot.positionCode === importState.slot)) importState.slot = 'tactic';
+    const rows = (importState.results || []).map((r, i) => {
+      const p = r.player;
+      let scored = [], fit = null;
+      if (p) {
+        scored = slots.map(x => Object.assign({}, x, { res: calculateSlotScore(p, x.slot, options) }));
+        if (importState.slot === 'tactic') {
+          scored.forEach(x => { if (x.res.score !== null && (!fit || x.res.score > fit.res.score)) fit = x; });
+        } else {
+          fit = scored.find(x => x.slot.positionCode === importState.slot) || null;
+        }
+      }
+      const impact = p ? engineFit20(p) : null;
+      return { i, r, p, scored, fit, score: fit && fit.res.score !== null ? fit.res.score : null, impact: impact === null ? null : impact * 5 };
+    });
+    const by = { pa: x => x.p ? x.p.pa : -1, ca: x => x.p ? x.p.ca : -1, score: x => x.score === null ? -1 : x.score, impact: x => x.impact === null ? -1 : x.impact };
+    if (by[importState.sort]) rows.sort((a, b) => by[importState.sort](b) - by[importState.sort](a));
+    return rows;
+  }
+
+  /** Every slot of the tactic for one player: the roles set there, his fit, and how at home he is in that position. */
+  function buildImportTacticPanel(scored) {
+    const panel = document.createElement('div');
+    panel.className = 'panel';
+    const list = scored.slice().sort((a, b) => (b.res.score === null ? -1 : b.res.score) - (a.res.score === null ? -1 : a.res.score));
+    const rows = list.map(x => x.res.score === null
+      ? `<tr><td>${esc(posLabelOf(x.slot.positionCode))}</td><td colspan="4" style="color:var(--muted)">No attribute data for these roles</td></tr>`
+      : `<tr><td>${esc(posLabelOf(x.slot.positionCode))}</td><td>${esc(x.role.ip.name)}</td><td>${esc(x.role.oop.name)}</td>
+          <td><span class="score-pill">${x.res.score.toFixed(1)}</span></td><td>${famTagHtml(x.res.familiarity)}</td></tr>`).join('');
+    panel.innerHTML = `
+      <div class="panel-head"><h2>Fit for your tactic</h2></div>
+      <p class="hint">His fit for the exact in- and out-of-possession roles set in each position of your tactic, best first. Playing out of his usual position lowers the score.</p>
+      <div class="table-wrap"><table class="results-table">
+        <thead><tr><th>Position</th><th>In possession</th><th>Out of possession</th><th>Fit</th><th>Familiarity</th></tr></thead>
+        <tbody>${rows || '<tr><td colspan="5" style="color:var(--muted)">Pick some positions on the pitch on the left first.</td></tr>'}</tbody>
+      </table></div>`;
+    return panel;
+  }
+
+  function importCsv(rows) {
+    const q = v => '"' + String(v === undefined || v === null ? '' : v).replace(/"/g, '""') + '"';
+    const lines = [['Player', 'Age', 'Club', 'Position', 'CA', 'PA', 'Tactic slot', 'Role', 'Fit', 'Impact', 'Match', 'Note'].map(q).join(',')];
+    rows.forEach(({ r, p, fit, score, impact }) => {
+      lines.push([r.src.name, r.src.age, p ? p.raw['Club'] : '', p ? p.info.Position : r.src.position, p ? p.ca : '', p ? p.pa : '',
+        fit && score !== null ? posLabelOf(fit.slot.positionCode) : '', fit && score !== null ? `${fit.role.ip.name} / ${fit.role.oop.name}` : '',
+        score === null ? '' : score.toFixed(1),
+        impact === null ? '' : impact.toFixed(1), r.status, r.note].map(q).join(','));
+    });
+    return lines.join('\r\n');
+  }
+
+  function renderImportList() {
+    const box = el.importBody;
+    if (!box) return;
+    if (!window.FM26Live) {
+      box.innerHTML = emptyNote('Import List looks players up in the whole game database, so it only works in the live app (FM27Plus.exe with the game open).');
+      return;
+    }
+    const rows = importRows();
+    const posChips = p => (p.ratings || []).map((v, k) => ({ v, k })).filter(x => x.v >= 10 && RATING_POS_LABELS[x.k])
+      .sort((a, b) => b.v - a.v).map(x => `<span>${RATING_POS_LABELS[x.k]} ${x.v}</span>`).join('');
+    const body = rows.map(({ i, r, p, fit, score, impact }) => {
+      const open = importState.open.has(i);
+      const mark = r.status === 'none' ? `<span class="match-note bad" title="${esc(r.note)}">Not found</span>`
+        : (r.status === 'exact' ? '' : `<span class="match-note" title="${esc(r.note)}">${r.status === 'ambiguous' ? 'Several match' : (r.status === 'age' ? 'Age differs' : (r.status === 'pos' ? 'Position differs' : 'Name differs'))}</span>`);
+      if (!p) {
+        return `<tr class="import-row missing"><td>${i + 1}</td><td><strong>${esc(r.src.name)}</strong></td><td>${r.src.age || '—'}</td><td colspan="8">${mark} ${esc(r.note)}</td></tr>`;
+      }
+      return `<tr class="import-row" data-i="${i}">
+        <td>${i + 1}</td>
+        <td><strong>${esc(p.info.Player)}</strong> ${mark}</td>
+        <td>${p.info.Age || '—'}</td>
+        <td>${esc(p.raw['Club'] || '—')}</td>
+        <td>${esc(p.info.Position)}</td>
+        <td>${p.ca || '—'}</td>
+        <td><strong>${p.pa || '—'}</strong></td>
+        <td class="pos-chips">${posChips(p)}</td>
+        <td>${fit && score !== null ? `<strong>${esc(posLabelOf(fit.slot.positionCode))}</strong> ${esc(fit.role.ip.name)} <span class="muted-inline">/ ${esc(fit.role.oop.name)}</span> <span class="score-pill">${score.toFixed(1)}</span> ${famTagHtml(fit.res.familiarity)}` : '—'}</td>
+        <td>${impactHtml(p)}</td>
+        <td>${open ? '▾' : '▸'}</td>
+      </tr>${open ? `<tr class="import-detail" data-detail="${i}"><td colspan="11"></td></tr>` : ''}`;
+    }).join('');
+
+    box.innerHTML = `
+      <div class="panel">
+        <div class="panel-head"><h2>Import List</h2></div>
+        <p class="hint">Paste a player list exported from the game (CSV), or choose the file. Any columns are fine: only <strong>Player</strong>, <strong>Age</strong> and <strong>Position</strong> are used to find each player in the game, then every player is rated here. Each is scored for the roles set in your tactic (the pitch on the left). Click a row for his attributes and his fit in every position of it.</p>
+        <div class="import-box">
+          <textarea id="importText" placeholder="Inf,Player,Nation,Club,World Reputation,Position,Age,Effectiveness&#10;Ctr,Alie Sesay,SLE,Precision,1.0,D (C) No-Nonsense Centre-Back,33,6/11">${esc(importState.text)}</textarea>
+          <div class="import-actions">
+            <input type="file" id="importFile" accept=".csv,.txt,.rtf" style="max-width:240px">
+            <button type="button" class="btn btn-sm btn-primary" id="importGo"${importState.loading ? ' disabled' : ''}>Look up</button>
+            <label class="filter-toggle" style="margin:0" title="Score every player for the roles set in one position of your tactic, or for whichever position of it suits him best">Compare for
+              <select id="importSlot"><option value="tactic"${importState.slot === 'tactic' ? ' selected' : ''}>Best position in my tactic</option>${importSlots().map(x =>
+                `<option value="${esc(x.slot.positionCode)}"${importState.slot === x.slot.positionCode ? ' selected' : ''}>${esc(posLabelOf(x.slot.positionCode))} — ${esc(x.role.name)}</option>`).join('')}</select></label>
+            <label class="filter-toggle" style="margin:0">Sort
+              <select id="importSort">${[['order', 'Export order'], ['pa', 'Potential'], ['ca', 'Current ability'], ['score', 'Tactic fit'], ['impact', 'Impact']]
+                .map(([v, l]) => `<option value="${v}"${v === importState.sort ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
+            <button type="button" class="btn btn-sm" id="importDownload"${rows.length ? '' : ' disabled'}>Download results (CSV)</button>
+            <span class="hint" style="margin:0">${esc(importState.status)}</span>
+          </div>
+        </div>
+        <div class="table-wrap"><table class="results-table">
+          <thead><tr><th>#</th><th>Player</th><th>Age</th><th>Club</th><th>Position</th><th>CA</th><th>PA</th><th title="Position familiarity 10-20, as the game lists it">Positions</th><th title="His fit for the roles set in your tactic">Fit for your tactic</th><th title="Match-engine fit (0-100): attributes weighted by what they were worth in FM27 matches (Fm-Match-Lab)">Impact</th><th></th></tr></thead>
+          <tbody>${body || '<tr><td colspan="11" style="color:var(--muted)">Paste a list above and press Look up.</td></tr>'}</tbody>
+        </table></div>
+      </div>`;
+
+    importState.open.forEach(i => {
+      const cell = box.querySelector(`tr[data-detail="${i}"] td`);
+      const row = rows.find(x => x.i === i);
+      if (cell && row && row.p) {
+        const wrap = document.createElement('div');
+        wrap.appendChild(buildAttributesPanel(row.p));
+        wrap.appendChild(buildEnginePanel(row.p));
+        wrap.appendChild(buildImportTacticPanel(row.scored));
+        cell.appendChild(wrap);
+      }
+    });
+
+    const text = box.querySelector('#importText');
+    text.addEventListener('input', () => { importState.text = text.value; });
+    box.querySelector('#importFile').addEventListener('change', (e) => {
+      const f = e.target.files && e.target.files[0];
+      if (!f) return;
+      const reader = new FileReader();
+      reader.onload = () => { importState.text = String(reader.result || ''); importLookup(); };
+      reader.readAsText(f);
+    });
+    box.querySelector('#importGo').addEventListener('click', () => { importState.text = text.value; importLookup(); });
+    box.querySelector('#importSlot').addEventListener('change', (e) => { importState.slot = e.target.value; renderImportList(); });
+    box.querySelector('#importSort').addEventListener('change', (e) => { importState.sort = e.target.value; renderImportList(); });
+    box.querySelector('#importDownload').addEventListener('click', () => {
+      const blob = new Blob([importCsv(rows)], { type: 'text/csv;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = 'player-ratings.csv';
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+    });
+    box.querySelectorAll('tr.import-row[data-i]').forEach(tr => tr.addEventListener('click', () => {
+      const i = parseInt(tr.dataset.i, 10);
+      if (importState.open.has(i)) importState.open.delete(i); else importState.open.add(i);
+      renderImportList();
+    }));
+  }
+
   function switchTab(tabName) {
     currentTab = tabName;
 
@@ -2060,6 +2327,7 @@
       scouting: { btn: el.tabBtnScouting, panel: el.tabScouting },
       world: { btn: el.tabBtnWorld, panel: el.tabWorld },
       matchLab: { btn: el.tabBtnMatchLab, panel: el.tabMatchLab },
+      importList: { btn: el.tabBtnImport, panel: el.tabImport },
     };
 
     Object.keys(tabs).forEach(name => {
@@ -2103,6 +2371,7 @@
     if (el.tabBtnYoungsters) el.tabBtnYoungsters.addEventListener('click', () => switchTab('youngsters'));
     if (el.tabBtnWorld) el.tabBtnWorld.addEventListener('click', () => switchTab('world'));
     if (el.tabBtnMatchLab) el.tabBtnMatchLab.addEventListener('click', () => switchTab('matchLab'));
+    if (el.tabBtnImport) el.tabBtnImport.addEventListener('click', () => switchTab('importList'));
     // links inside the tabs that open another tab ("see the Match Lab tab")
     document.addEventListener('click', (e) => {
       const a = e.target.closest ? e.target.closest('[data-goto]') : null;
@@ -2187,6 +2456,20 @@
       el.potentialToggle.addEventListener('change', () => computeAndRender());
     }
 
+    const hiddenList = document.getElementById('hiddenList');
+    if (hiddenList) {
+      hiddenList.addEventListener('change', (e) => {
+        const cb = e.target;
+        if (!cb || !cb.dataset || cb.dataset.pid === undefined) return;
+        if (cb.checked) hiddenIds.add(cb.dataset.pid); else hiddenIds.delete(cb.dataset.pid);
+        saveHiddenIds();
+        squad = { players: visibleSquad(fullSquad) };
+        const countEl = document.getElementById('hiddenCount');
+        const n = fullSquad.filter(p => hiddenIds.has(String(p.id))).length;
+        if (countEl) countEl.textContent = n ? `(${n} hidden)` : '';
+        computeAndRender();
+      });
+    }
     if (el.hideInjuredToggle) {
       el.hideInjuredToggle.addEventListener('change', () => computeAndRender());
     }
@@ -2290,11 +2573,44 @@
     });
   }
 
+  // --- Hidden players: leave a player out of every squad list (e.g. one who has left or retired) ---
+  // Remembered per computer by player ID, so it survives a rescan. Only the live squad uses it.
+  const HIDDEN_STORAGE_KEY = 'fm27plus.hiddenPlayers';
+  let hiddenIds = new Set();
+  try {
+    const saved = JSON.parse(localStorage.getItem(HIDDEN_STORAGE_KEY) || '[]');
+    if (Array.isArray(saved)) hiddenIds = new Set(saved.map(String));
+  } catch (e) { /* storage unavailable: nothing hidden */ }
+
+  function visibleSquad(players) {
+    return players.filter(p => !hiddenIds.has(String(p.id)));
+  }
+
+  function saveHiddenIds() {
+    try { localStorage.setItem(HIDDEN_STORAGE_KEY, JSON.stringify([...hiddenIds])); } catch (e) { /* storage unavailable */ }
+  }
+
+  function renderHiddenPanel() {
+    const box = document.getElementById('hiddenPlayersBox');
+    const list = document.getElementById('hiddenList');
+    if (!box || !list) return;
+    box.hidden = fullSquad.length === 0;
+    const count = fullSquad.filter(p => hiddenIds.has(String(p.id))).length;
+    const countEl = document.getElementById('hiddenCount');
+    if (countEl) countEl.textContent = count ? `(${count} hidden)` : '';
+    const esc = t => String(t == null ? '' : t).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    list.innerHTML = fullSquad.slice().sort((a, b) => String(a.info.Player).localeCompare(String(b.info.Player))).map(p =>
+      `<label><input type="checkbox" data-pid="${esc(p.id)}"${hiddenIds.has(String(p.id)) ? ' checked' : ''}> ${esc(p.info.Player)}<span class="sub">${esc(p.info.Age != null ? p.info.Age : '')}</span></label>`
+    ).join('');
+  }
+
   // Entry points for memory-bridge.js (live data straight from FM's memory).
   window.FM26App = {
     setSquad(players, statusText, info) {
       if (info && info.game_date) gameDate = parseDmy(info.game_date);
-      squad = { players };
+      fullSquad = players;
+      squad = { players: visibleSquad(players) };
+      renderHiddenPanel();
       if (el.importStatus) el.importStatus.textContent = statusText || '';
       computeAndRender();
     },

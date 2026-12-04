@@ -40,7 +40,9 @@ is an **estimate**, not a value read from the game:
 - loans use looser thresholds (a season at a smaller club for games is an easy sell), go up for players
   outside their club's best 11 who'd be in your squad, down for key players, players who wouldn't make your
   best 22 and players over 28, and are impossible for free agents and players already out on loan; free
-  agents are always interested in a transfer.
+  agents are judged on their own standing: a free agent whose reputation is well above your club's isn't
+  assumed to want a move down just because he is free (his reputation, less 400 for being out of work, is compared
+  with your club's stature like a club would be).
 
 Every threshold is a constant at the top of `fm26mem/interest.py`. They have **not** been checked against
 the game's own Player Interest lists yet - see `CALIBRATION.md`.
@@ -54,6 +56,14 @@ counts for the club's country (a youth-intake player listed "KäPa 0-21" is Finl
 progress ("243/1095 days") don't count yet. Checked against the game's Eligibility screen for eight
 players, and against the HGN tags in the KäPa squad. Country-specific types (Belgium's "0-23 or Belgian",
 England's "0-19 (1 year)", ...) are not offered.
+
+**Import List tab:** paste (or choose) a player list exported from the game, in CSV. The export can have any
+columns; only *Player*, *Age* and *Position* are used. Each player is found in the whole game database by name and
+age (position tells namesakes apart; accents and capitals don't matter), then shown with his club, CA, PA, the
+positions he is rated at, his fit for the roles set in your tactic (the best slot for him, or the one you pick
+under *Compare for*) and match-engine impact. Click a row for every attribute and his fit in every position of
+your tactic. Players it can't place are marked ("Not found", "Several match", "Age differs", "Position
+differs") rather than guessed at. *Download results* saves the table as a CSV.
 
 **Max players:** leave it blank (the default) and the pool loads **every player
 that matches your filters** - about 12,500 with the default age ≤ 24 / potential

@@ -25,6 +25,11 @@
         <div id="liveClubRow" class="hint" style="margin:6px 0" hidden title="You've managed more than one club in this save, so the game still marks players at each of them. Pick the club whose squad you want to analyse.">
           Squad club: <select id="liveClub" style="margin-left:6px"></select>
         </div>
+        <details class="hide-box" id="hiddenPlayersBox" hidden>
+          <summary title="Leave a player out of every squad list and tactic calculation, for example one who has left or retired. Your choices are remembered on this computer; untick him to bring him back.">Hide players <span id="hiddenCount"></span></summary>
+          <div id="hiddenList" class="hide-list"></div>
+          <p class="hint" style="margin:6px 0 0">Ticked players are left out of Squad Depth, Tactical Fit and the tactic tools. Nothing is changed in the game.</p>
+        </details>
         <p class="hint" id="liveHint">Reads your open save straight from Football Manager's memory. Your squad is whoever's current club is yours right now. It only ever reads &mdash; nothing is written to the game.</p>
       </section>
 
@@ -193,6 +198,7 @@
           <button type="button" class="tab-btn" id="tabBtnScouting" role="tab" aria-selected="false">Scouting</button>
           <button type="button" class="tab-btn" id="tabBtnWorld" role="tab" aria-selected="false">World</button>
           <button type="button" class="tab-btn" id="tabBtnMatchLab" role="tab" aria-selected="false" title="What FM27's match engine rewards, measured: Fm-Match-Lab's studies, with your squad checked against them">Match Lab</button>
+          <button type="button" class="tab-btn" id="tabBtnImport" role="tab" aria-selected="false" title="Import a list of players exported from the game and see their ratings">Import List</button>
         </div>
         <label class="filter-toggle">
           <input type="checkbox" id="relatedOnlyToggle">
@@ -332,6 +338,11 @@
       <!-- TAB: WORLD -->
       <div id="tabWorld" class="tab-panel" hidden>
         <div id="worldBody"></div>
+      </div>
+
+      <!-- TAB: IMPORT LIST -->
+      <div id="tabImport" class="tab-panel" hidden>
+        <div id="importBody"></div>
       </div>
 
       <!-- TAB: MATCH LAB -->

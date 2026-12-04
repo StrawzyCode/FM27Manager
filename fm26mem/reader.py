@@ -3,6 +3,7 @@ import datetime
 import os
 import re
 import time
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
@@ -20,6 +21,10 @@ OVERLAP = 4 * 1024 * 1024
 # A record cut short at the end of its memory block is still used when at least this much of it could
 # be read: every field the reader uses lies below it (the furthest, the previous club, ends at 0x250).
 PARTIAL_RECORD_MIN = 0x300
+# Some players (FM27: ~12k, e.g. ones who have announced their retirement) are stored 'split': the player half
+# (ratings, attributes, ability, condition...) lies SPLIT_SHIFT bytes before where the fixed layout puts it
+# relative to the person half (name, ID, contract...). See Snapshot split handling.
+SPLIT_SHIFT = 0xF8
 
 
 class FMNotRunning(RuntimeError):
@@ -187,13 +192,26 @@ def _rel_type(pair):
     return (pair[0] << 8) | pair[1]
 
 
+def _norm_name(text):
+    """Lower-case, accent-free, punctuation-free form of a name, for matching an export against the game."""
+    t = unicodedata.normalize('NFKD', text or '')
+    t = ''.join(c for c in t if not unicodedata.combining(c)).lower()
+    t = re.sub(r"[-_.']", ' ', t)
+    return ' '.join(re.sub(r'[^a-z0-9 ]', '', t).split())
+
+
+POSITION_RATING_INDEX = {'GK': 0, 'DL': 2, 'DC': 3, 'DR': 4, 'DM': 5, 'ML': 6, 'MC': 7, 'MR': 8,
+                         'AML': 9, 'AMC': 10, 'AMR': 11, 'ST': 12, 'WBL': 13, 'WBR': 14}
+
+
 class Snapshot:
     """Everything decoded from one scan of the process."""
 
-    def __init__(self, proc, N, addrs, info):
+    def __init__(self, proc, N, addrs, info, split=None):
         self.proc = proc
         self.N = N
         self.addrs = addrs
+        self.split = np.zeros(len(N), dtype=bool) if split is None else split   # player half stored SPLIT_SHIFT earlier
         self.info = info
         self.batch = BatchReader(proc)
         self._club_cache = {}
@@ -323,6 +341,7 @@ class Snapshot:
                 if s is not None:
                     table[e] = s
         first, last, common = ([table.get(int(p), '') if p else '' for p in col.tolist()] for col in self.ptr_name)
+        self.first_names, self.last_names, self.common_names = first, last, common
         self.names = [c if c else ('%s %s' % (f, l)).strip() for f, l, c in zip(first, last, common)]
         self.info['names_ms'] = int((time.time() - t0) * 1000)
 
@@ -638,7 +657,7 @@ class Snapshot:
             loyalty=self.personality[:, L.PERSONALITY_ORDER.index('Loyalty')].astype(np.int64),
             months_left=self.contract_months_left(), on_loan=self.loan_club_ptr != 0,
             same_nation=(self.ptr_nation == np.uint64(self.home_nation_ptr)) if self.home_nation_ptr else np.zeros(self.n, bool),
-            my_rep=my_rep, my_stature=my_stature, my_cas=self.ca[squad])
+            my_rep=my_rep, my_stature=my_stature, my_cas=self.ca[squad], current_rep=self.rep[:, 1].astype(np.int64))
         return self._interest
 
     # ------------------------------------------------------- home-grown status
@@ -824,6 +843,7 @@ class Snapshot:
         bytes from the sharpness to the player ID. A record whose ID no longer matches (its page moved, another save
         was loaded) keeps the values from the scan. Returns how many players were refreshed."""
         idx = np.asarray(idx, dtype=np.int64)
+        idx = idx[~self.split[idx]] if len(idx) else idx      # a split record's halves aren't contiguous: keep the scan's values
         if not len(idx):
             return 0
         lo = L.OFF_SHARPNESS
@@ -961,6 +981,72 @@ class Snapshot:
         out = {ST_LABELS[c]: int((s == c).sum()) for c in (ST_CURRENT, ST_LOAN_IN, ST_LOAN_OUT, ST_GONE)}
         # of the flagged players who are no longer here, those who now belong to another club
         out['moved'] = int(((self.squad_status == ST_GONE) & self.valid & (self.club_ptr != 0)).sum())
+        return out
+
+    # ------------------------------------------------------------ name lookup
+    def _name_index(self):
+        """{normalised name: [indices]} over every valid player, by his usual name and by first + last name; and
+        {surname + first initial: [indices]} for exports that spell a first name differently. Built once per scan."""
+        if getattr(self, '_names_idx', None) is None:
+            full, short = {}, {}
+            for i in np.flatnonzero(self.valid).tolist():
+                keys = {_norm_name(self.names[i]), _norm_name('%s %s' % (self.first_names[i], self.last_names[i]))}
+                for k in keys:
+                    if k:
+                        full.setdefault(k, []).append(i)
+                last = _norm_name(self.last_names[i] or self.names[i].split(' ')[-1])
+                first = _norm_name(self.first_names[i] or self.names[i])
+                if last and first:
+                    short.setdefault('%s|%s' % (last, first[0]), []).append(i)
+            self._names_idx = (full, short)
+        return self._names_idx
+
+    def lookup(self, queries):
+        """Match exported players (name, age, listed positions) to players in the game database.
+
+        Each query is {'name': str, 'age': int or None, 'pos': [codes like 'DC', 'WBR', 'ST']}. Candidates share his
+        normalised name (else his surname and first initial); the closest age wins (an export's age is today's, as ours
+        is, so equal is normal; one year out is allowed for a stale export), then the most listed positions he really
+        plays, then the higher potential. Returns [(index or None, status, note, number of candidates)]."""
+        full, short = self._name_index()
+        out = []
+        for q in queries:
+            name = _norm_name(q.get('name', ''))
+            age = q.get('age')
+            codes = [POSITION_RATING_INDEX[c] for c in q.get('pos', []) if c in POSITION_RATING_INDEX]
+            cands = list(full.get(name, []))
+            fuzzy = False
+            if not cands and name:
+                parts = name.split()
+                if len(parts) >= 2:
+                    cands = list(short.get('%s|%s' % (parts[-1], parts[0][0]), []))
+                    fuzzy = bool(cands)
+            if not cands:
+                out.append((None, 'none', 'no player with that name', 0))
+                continue
+
+            def key(i):
+                dage = abs(int(self.age[i]) - int(age)) if age is not None else 0
+                overlap = sum(1 for c in codes if self.ratings[i, c] >= L.POSITION_LISTED_AT)
+                return (dage, -overlap, -int(self.pa[i]), i)
+            cands.sort(key=key)
+            best = cands[0]
+            dage = key(best)[0]
+            if age is not None and dage > 1:
+                out.append((None, 'none', 'name found but %d is not his age (game says %d)' % (age, int(self.age[best])), len(cands)))
+                continue
+            close = [i for i in cands if key(i)[:2] == key(best)[:2]]
+            if codes and key(best)[1] == 0:                    # same name and age, but he plays none of the listed positions
+                status, note = 'pos', 'the export lists a different position from the one he plays in the game (%s)' % self.position_string(best)
+            elif len(close) > 1:
+                status, note = 'ambiguous', '%d players match name, age and positions; showing the highest potential' % len(close)
+            elif fuzzy:
+                status, note = 'fuzzy', 'matched on surname and first initial: %s' % self.names[best]
+            elif dage:
+                status, note = 'age', 'game says %d, export says %d' % (int(self.age[best]), age)
+            else:
+                status, note = 'exact', ''
+            out.append((best, status, note, len(cands)))
         return out
 
     def query(self, min_age=None, max_age=None, min_pa=None, min_ca=None, exclude_squad=True,
@@ -1129,6 +1215,55 @@ class FM26Reader:
             raise error
         return best
 
+    def _scan_split(self, proc, vt, known, lo, hi):
+        """Records whose player half sits SPLIT_SHIFT bytes before the usual place (see SPLIT_SHIFT).
+
+        The normal scan finds records by their player vtable repeating one record apart; a split record is
+        not on that grid, so it is looked for on its own: a player-half vtable (`vt`) that is not a known record start,
+        whose person half (SPLIT_SHIFT bytes on) looks like a real one - engine vtable, a used tag, a plausible
+        birth date, sane ratings and attributes. The two halves are joined into one ordinary 968-byte row;
+        its address is the person half's, which is what contracts and loans point back at."""
+        empty = (np.empty((0, L.RECORD_SIZE), dtype=np.uint8), np.empty(0, dtype=np.int64))
+        tasks = []
+        for base, size, _prot, _t in proc.regions(types=(MEM_PRIVATE, MEM_MAPPED), writable_only=True, min_size=4096):
+            off = 0
+            while off < size:
+                tasks.append((base + off, min(CHUNK + 16, size - off)))
+                off += CHUNK
+
+        def find(task):
+            addr, n = task
+            arr = proc.read(addr, n)
+            if arr is None or len(arr) < 16:
+                return None
+            q = arr[:len(arr) // 8 * 8].view(np.uint64)
+            k = np.flatnonzero(q[:-2] == np.uint64(vt)) if len(q) > 2 else np.empty(0, dtype=np.int64)
+            return (addr + k.astype(np.int64) * 8) if k.size else None
+
+        with ThreadPoolExecutor(max_workers=min(8, (os.cpu_count() or 4))) as ex:
+            found = [r for r in ex.map(find, tasks) if r is not None]
+        if not found:
+            return empty
+        cand = np.unique(np.concatenate(found))
+        cand = cand[~np.isin(cand, np.fromiter(known, dtype=np.int64, count=len(known)))]
+        if not len(cand):
+            return empty
+        tail = L.RECORD_SIZE - L.PRE
+        rows, ok = gather(proc, cand.astype(np.uint64), SPLIT_SHIFT + L.PRE + tail)
+        player = rows[:, :L.PRE]
+        person = rows[:, SPLIT_SHIFT + L.PRE:SPLIT_SHIFT + L.PRE + tail]
+        row = np.concatenate([player, person], axis=1)
+        pv = np.ascontiguousarray(person[:, 0:8]).view('<u8').ravel()
+        tag = np.ascontiguousarray(row[:, L.OFF_TAG:L.OFF_TAG + 4]).view('<u4').ravel()
+        dday = np.ascontiguousarray(row[:, L.OFF_DOB:L.OFF_DOB + 2]).view('<u2').ravel().astype(np.int32)
+        dyear = np.ascontiguousarray(row[:, L.OFF_DOB + 2:L.OFF_DOB + 4]).view('<u2').ravel().astype(np.int32)
+        ca = np.ascontiguousarray(row[:, L.OFF_CA:L.OFF_CA + 2]).view('<u2').ravel()
+        good = (ok & (pv >= np.uint64(lo)) & (pv < np.uint64(hi)) & (tag != L.TAG_UNUSED)
+                & (dyear >= 1960) & (dyear <= 2015) & (dday >= 1) & (dday <= 366)
+                & (row[:, L.OFF_ATTRS:L.OFF_ATTRS + 54].max(axis=1) <= 100)
+                & (row[:, L.OFF_RATINGS:L.OFF_RATINGS + 15].max(axis=1) <= 20) & (ca <= 200))
+        return row[good], cand[good] + SPLIT_SHIFT
+
     def _scan(self, proc):
         t0 = time.time()
         eng = proc.modules().get(ENGINE_DLL)
@@ -1247,7 +1382,18 @@ class FM26Reader:
             'scanned_mb': int(total_bytes / 1048576), 'pages': len(runs),
             'scan_ms': int((t_scan - t0) * 1000), 'read_ms': int((t_read - t_scan) * 1000),
         }
-        snap = Snapshot(proc, N, bases, info)
+        split = np.zeros(len(N), dtype=bool)
+        t_s = time.time()
+        # the vtable that starts a player half (the scan above locked onto the person one, 0x140 further on)
+        heads, hcounts = np.unique(np.ascontiguousarray(N[::50, 0:8]).view('<u8').ravel(), return_counts=True)
+        N2, b2 = self._scan_split(proc, int(heads[int(np.argmax(hcounts))]), set(bases.tolist()), lo, hi)
+        if len(N2):
+            N = np.concatenate([N, N2])
+            bases = np.concatenate([bases, b2])
+            split = np.concatenate([split, np.ones(len(N2), dtype=bool)])
+        info['split_players'] = int(len(N2))
+        info['split_ms'] = int((time.time() - t_s) * 1000)
+        snap = Snapshot(proc, N, bases, info, split)
         snap.validate()
         with ThreadPoolExecutor(max_workers=2) as ex:      # names and clubs are independent reads
             for f in [ex.submit(snap.resolve_names), ex.submit(snap.resolve_clubs)]:
